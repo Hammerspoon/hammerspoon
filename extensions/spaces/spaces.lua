@@ -80,19 +80,26 @@ local getDockElement = function()
     return _dockElement
 end
 
-local _missionControlGroup
-local getMissionControlGroup = function()
-    if not (_missionControlGroup and _missionControlGroup:isValid()) then
-        _missionControlGroup = nil
-        local dockElement = getDockElement()
-        for _,v in ipairs(dockElement) do
-            if v.AXIdentifier == "mc" then
-                _missionControlGroup = v
-                break
-            end
-        end
+-- Mission Control's spaces bar: the Dock's "mc" group up to macOS 26. On macOS 27 the Dock no
+-- longer hosts it; the "mc.display" groups are direct children of the WindowManager application
+-- instead, so that element is returned in their place. Either way, nil means Mission Control isn't
+-- showing. Not cached, because WindowManager's element stays valid when Mission Control closes.
+local hasDisplayChild = function(element)
+    for _, v in ipairs(element:attributeValue("AXChildren") or {}) do
+        if v.AXIdentifier == "mc.display" then return true end
     end
-    return _missionControlGroup
+    return false
+end
+local getMissionControlGroup = function()
+    for _, v in ipairs(getDockElement()) do
+        if v.AXIdentifier == "mc" and hasDisplayChild(v) then return v end
+    end
+    local wm = application.applicationsForBundleID("com.apple.WindowManager")[1]
+    if wm then
+        local wmElement = axuielement.applicationElement(wm)
+        if wmElement and hasDisplayChild(wmElement) then return wmElement end
+    end
+    return nil
 end
 
 local openMissionControl = function()
@@ -111,7 +118,7 @@ local findSpacesSubgroup = function(targetIdentifier, screenID)
         missionControlGroup = getMissionControlGroup()
     end
     if not missionControlGroup then
-        return nil, "unable to get Mission Control data from the Dock"
+        return nil, "unable to get Mission Control data from the Dock or WindowManager"
     end
 
     local mcChildren = missionControlGroup:attributeValue("AXChildren") or {}
@@ -187,7 +194,7 @@ module.data_missionControlAXUIElementData = function(callback)
         missionControlGroup = getMissionControlGroup()
     end
     if not missionControlGroup then
-        return nil, "unable to get Mission Control data from the Dock"
+        return nil, "unable to get Mission Control data from the Dock or WindowManager"
     end
 
     -- delay to make sure Mission Control has stabilized
