@@ -1,4 +1,7 @@
 #import "common.h"
+#import <dlfcn.h>
+#import <stdint.h>
+#import <string.h>
 
 static LSRefTable refTable = LUA_NOREF ;
 
@@ -164,6 +167,82 @@ static int axuielement_getApplicationElementForPID(lua_State *L) {
         CFRelease(value) ;
     }
     return 1 ;
+}
+
+/// hs.axuielement.windowElementsForPID(pid[, startID]) -> table, nextID | nil, error
+/// Function
+/// Performs an opt-in, bounded search for a process's window accessibility elements.
+///
+/// Parameters:
+///  * pid - The positive process ID to search
+///  * startID - Optional non-negative accessibility element ID to start at (default 0)
+///
+/// Returns:
+///  * A table of window accessibility elements and the next element ID to inspect,
+///    or nil and an error if the required private APIs are unavailable
+///
+/// Notes:
+///  * This can discover windows on inactive Spaces which AXWindows does not expose.
+///    It uses private accessibility token APIs and may stop working on future macOS versions.
+///  * Each call inspects at most 4096 element IDs and has a 50 ms search budget.
+///    A single IPC query may exceed that budget. Avoid scanning repeatedly on the main thread.
+///  * Results are partial. An empty table does not mean the process has no windows.
+///    Pass nextID to another call to continue; nextID is not an end-of-search marker.
+///  * Multiple batches can contain the same window. Deduplicate using asHSWindow():id().
+///  * This does not switch Spaces, activate applications, or move windows. The normal
+///    AXWindows API should remain the first choice; this is an explicit fallback.
+static int axuielement_windowElementsForPID(lua_State *L) {
+    LuaSkin *skin = [LuaSkin sharedWithState:L] ;
+    [skin checkArgs:LS_TNUMBER | LS_TINTEGER, LS_TNUMBER | LS_TINTEGER | LS_TOPTIONAL, LS_TBREAK] ;
+    lua_Integer rawPID = luaL_checkinteger(L, 1) ;
+    lua_Integer startID = luaL_optinteger(L, 2, 0) ;
+    luaL_argcheck(L, rawPID > 0 && rawPID <= INT32_MAX, 1, "positive process ID required") ;
+    luaL_argcheck(L, startID >= 0 && startID <= LUA_MAXINTEGER - 4096, 2, "element ID out of range") ;
+
+    AXUIElementRef (*createElement)(CFDataRef) = dlsym(RTLD_DEFAULT, "_AXUIElementCreateWithRemoteToken") ;
+    AXError (*getWindowID)(AXUIElementRef, uint32_t *) = dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow") ;
+    if (!createElement || !getWindowID) {
+        lua_pushnil(L) ;
+        lua_pushstring(L, "private accessibility token APIs unavailable") ;
+        return 2 ;
+    }
+
+    // Remote Cocoa token: pid (4), zero (4), 'coco' (4), element ID (8).
+    // Use byte offsets: a C struct could insert padding before the 64-bit ID.
+    uint8_t bytes[20] = { 0 } ;
+    pid_t pid = (pid_t)rawPID ;
+    uint32_t magic = 0x636f636f ;
+    memcpy(bytes, &pid, sizeof(pid)) ;
+    memcpy(bytes + 8, &magic, sizeof(magic)) ;
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.05 ;
+    uint64_t nextID = (uint64_t)startID ;
+    uint64_t endID = nextID + 4096 ;
+    NSMutableSet *seen = [NSMutableSet set] ;
+    lua_newtable(L) ;
+    lua_Integer count = 0 ;
+    for (; nextID < endID && CFAbsoluteTimeGetCurrent() < deadline; nextID++) {
+        memcpy(bytes + 12, &nextID, sizeof(nextID)) ;
+        CFDataRef token = CFDataCreate(kCFAllocatorDefault, bytes, sizeof(bytes)) ;
+        if (!token) break ;
+        AXUIElementRef element = createElement(token) ;
+        CFRelease(token) ;
+        if (!element) continue ;
+        AXUIElementSetMessagingTimeout(element, 0.01) ;
+        uint32_t windowID = 0 ;
+        if (getWindowID(element, &windowID) == kAXErrorSuccess && windowID && ![seen containsObject:@(windowID)]) {
+            CFTypeRef role = NULL ;
+            AXError error = AXUIElementCopyAttributeValue(element, kAXRoleAttribute, &role) ;
+            if (error == kAXErrorSuccess && role && CFEqual(role, kAXWindowRole)) {
+                [seen addObject:@(windowID)] ;
+                pushAXUIElement(L, element) ;
+                lua_rawseti(L, -2, ++count) ;
+            }
+            if (role) CFRelease(role) ;
+        }
+        CFRelease(element) ;
+    }
+    lua_pushinteger(L, (lua_Integer)nextID) ;
+    return 2 ;
 }
 
 #pragma mark - Module Methods
@@ -1265,6 +1344,7 @@ static luaL_Reg moduleLib[] = {
     {"windowElement",            axuielement_getWindowElement},
     {"applicationElement",       axuielement_getApplicationElement},
     {"applicationElementForPID", axuielement_getApplicationElementForPID},
+    {"windowElementsForPID",     axuielement_windowElementsForPID},
 
     {NULL,                       NULL}
 } ;
