@@ -2,6 +2,9 @@
 @import LuaSkin ;
 
 #import "private.h"
+#import "compat.h"
+#import <dlfcn.h>
+#import <limits.h>
 
 static const char * const USERDATA_TAG = "hs.spaces" ;
 static LSRefTable refTable = LUA_NOREF;
@@ -149,10 +152,11 @@ static int spaces_windowsForSpace(lua_State *L) { // NOTE: wrapped in init.lua
 ///  * `force` - an optional boolean specifying whether the window should be tried to move even if the spaces aren't compatible
 ///
 /// Returns:
-///  * true if the window was moved; otherwise nil and an error message.
+///  * true if the move request returned success or the window was already on the target Space; otherwise nil and an error message.
 ///
 /// Notes:
 ///  * a window can only be moved from a user space to another user space -- you cannot move the window of a full screen (or tiled) application to another space. you also cannot move a window *to* the same space as a full screen application unless `force` is set to true and even then it works for floating windows only.
+///  * macOS may refuse moves of other applications' windows. A successful request is not proof of arrival; use `hs.spaces.windowSpaces` to verify the result before changing the window's frame.
 static int spaces_moveWindowToSpace(lua_State *L) { // NOTE: wrapped in init.lua
     LuaSkin *skin = [LuaSkin sharedWithState:L] ;
     [skin checkArgs:LS_TNUMBER | LS_TINTEGER, LS_TNUMBER | LS_TINTEGER, LS_TBOOLEAN | LS_TOPTIONAL, LS_TBREAK] ;
@@ -182,9 +186,21 @@ static int spaces_moveWindowToSpace(lua_State *L) { // NOTE: wrapped in init.lua
 
 // https://github.com/koekeishiya/yabai/commit/98bbdbd1363f27d35f09338cded0de1ec010d830
             if (workspace_is_macos_sonoma14_5_or_newer()) {
-                SLSSpaceSetCompatID(g_connection, sid, 0x79616265);
-                SLSSetWindowListWorkspace(g_connection, &wid, 1, 0x79616265);
-                SLSSpaceSetCompatID(g_connection, sid, 0x0);
+                HSSpacesCompatResult result = HSSpacesMoveWithCompatID(g_connection, wid, sid,
+                                                                     SLSSpaceSetCompatID, SLSSetWindowListWorkspace);
+                if (result.setup != kCGErrorSuccess) {
+                    CFRelease(spacesList);
+                    lua_pushnil(L);
+                    lua_pushfstring(L, "SLSSpaceSetCompatID failed (%d)", result.setup);
+                    return 2;
+                }
+                if (result.move != kCGErrorSuccess || result.cleanup != kCGErrorSuccess) {
+                    CFRelease(spacesList);
+                    lua_pushnil(L);
+                    lua_pushfstring(L, "SLSSetWindowListWorkspace returned %d; clearing compatibility ID returned %d",
+                                   result.move, result.cleanup);
+                    return 2;
+                }
             } else {
                 SLSMoveWindowsToManagedSpace(g_connection, (__bridge CFArrayRef)windows, sid) ;
             }
@@ -197,6 +213,80 @@ static int spaces_moveWindowToSpace(lua_State *L) { // NOTE: wrapped in init.lua
         return 2 ;
     }
     return 1 ;
+}
+
+/// hs.spaces.assignApplicationToSpace(pid, spaceID) -> true | nil, error
+/// Function
+/// Assigns all of an application's windows to a desktop Space, or clears that assignment.
+///
+/// Parameters:
+///  * `pid` - The positive integer process ID of a running application, as returned by `hs.application:pid()`.
+///  * `spaceID` - The ID of an existing regular desktop Space, or 0 to clear the application's assignment.
+///
+/// Returns:
+///  * true if the assignment request returned success; otherwise nil and an error message.
+///
+/// Notes:
+///  * This affects the whole process, including windows on other displays, inactive desktops, and minimized windows. Future windows are also assigned until the assignment is cleared or the process exits. This is not a per-window replacement for `hs.spaces.moveWindowToSpace`.
+///  * On macOS 27.3, this can move application windows even when per-window Space moves are refused. It uses a private API and is not guaranteed on other macOS versions.
+///  * Clearing with `spaceID` 0 leaves existing windows where they are and lets future windows open normally. It may clear an existing application desktop assignment; callers must account for any assignment they want to preserve.
+///  * The operation is asynchronous. A true result is not proof of movement. Verify each expected window with `hs.spaces.windowSpaces`, then clear the assignment if it was only needed temporarily. Also clear temporary assignments on failure or timeout.
+///  * Full-screen and sticky windows are not supported. This function does not validate individual windows, change frames, switch the active desktop, or create desktops.
+static int spaces_assignApplicationToSpace(lua_State *L) {
+    LuaSkin *skin = [LuaSkin sharedWithState:L];
+    [skin checkArgs:LS_TNUMBER | LS_TINTEGER, LS_TNUMBER | LS_TINTEGER, LS_TBREAK];
+    lua_Integer pidValue = lua_tointeger(L, 1);
+    lua_Integer sidValue = lua_tointeger(L, 2);
+    if (pidValue <= 0 || pidValue > INT_MAX) return luaL_argerror(L, 1, "expected a positive process ID");
+    if (sidValue < 0) return luaL_argerror(L, 2, "expected a desktop Space ID or 0");
+
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pidValue];
+    if (!app || app.terminated) {
+        lua_pushnil(L);
+        lua_pushstring(L, "process is not a running application");
+        return 2;
+    }
+    CGError (*assign)(int, pid_t, uint64_t) = dlsym(RTLD_DEFAULT, "SLSProcessAssignToSpace");
+    if (!assign) {
+        lua_pushnil(L);
+        lua_pushstring(L, "SLSProcessAssignToSpace is unavailable");
+        return 2;
+    }
+    if (sidValue != 0) {
+        // SLSSpaceGetType can report 0 for a nonexistent ID; check the actual inventory.
+        CFArrayRef copied = SLSCopyManagedDisplaySpaces(g_connection);
+        if (!copied) {
+            lua_pushnil(L);
+            lua_pushstring(L, "SLSCopyManagedDisplaySpaces returned NULL");
+            return 2;
+        }
+        BOOL found = NO;
+        for (NSDictionary *display in (__bridge NSArray *)copied) {
+            for (NSDictionary *space in display[@"Spaces"]) {
+                NSNumber *identifier = space[@"ManagedSpaceID"] ?: space[@"id64"];
+                NSNumber *type = space[@"type"];
+                if (identifier && identifier.unsignedLongLongValue == (uint64_t)sidValue && type && type.intValue == 0) {
+                    found = YES;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+        CFRelease(copied);
+        if (!found) {
+            lua_pushnil(L);
+            lua_pushstring(L, "target Space is not an existing regular desktop");
+            return 2;
+        }
+    }
+    CGError result = assign(g_connection, (pid_t)pidValue, (uint64_t)sidValue);
+    if (result != kCGErrorSuccess) {
+        lua_pushnil(L);
+        lua_pushfstring(L, "SLSProcessAssignToSpace failed (%d)", result);
+        return 2;
+    }
+    lua_pushboolean(L, true);
+    return 1;
 }
 
 /// hs.spaces.windowSpaces(window) -> table | nil, error
@@ -260,6 +350,7 @@ static luaL_Reg moduleLib[] = {
     {"focusedSpace",              spaces_getActiveSpace},
 
     {"moveWindowToSpace",         spaces_moveWindowToSpace},
+    {"assignApplicationToSpace",  spaces_assignApplicationToSpace},
     {"windowsForSpace",           spaces_windowsForSpace},
     {"windowSpaces",              spaces_windowSpaces},
 

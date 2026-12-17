@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A1E002000000000000000001 /* HSspaces.m in Sources */ = {isa = PBXBuildFile; fileRef = A1E002000000000000000002 /* HSspaces.m */; };
+		A1E002000000000000000003 /* test_spaces.lua in Resources */ = {isa = PBXBuildFile; fileRef = A1E002000000000000000004 /* test_spaces.lua */; };
 		220B882A27F8F954006C0B2B /* test_image.lua in Resources */ = {isa = PBXBuildFile; fileRef = 220B882927F8F954006C0B2B /* test_image.lua */; };
 		220B882C27F8F9A3006C0B2B /* HSimage.m in Sources */ = {isa = PBXBuildFile; fileRef = 220B882B27F8F9A3006C0B2B /* HSimage.m */; };
 		220E0B1A29B07EFA003B0BBD /* HSStreamDeckDevicePedal.h in Headers */ = {isa = PBXBuildFile; fileRef = 220E0B1829B07EFA003B0BBD /* HSStreamDeckDevicePedal.h */; };
@@ -1580,6 +1582,9 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		A1E002000000000000000005 /* compat.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = compat.h; path = extensions/spaces/compat.h; sourceTree = "<group>"; };
+		A1E002000000000000000002 /* HSspaces.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = HSspaces.m; sourceTree = "<group>"; };
+		A1E002000000000000000004 /* test_spaces.lua */ = {isa = PBXFileReference; lastKnownFileType = text; name = test_spaces.lua; path = extensions/spaces/test_spaces.lua; sourceTree = "<group>"; };
 		220B882927F8F954006C0B2B /* test_image.lua */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text; name = test_image.lua; path = extensions/image/test_image.lua; sourceTree = "<group>"; };
 		220B882B27F8F9A3006C0B2B /* HSimage.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = HSimage.m; sourceTree = "<group>"; };
 		220E0B1829B07EFA003B0BBD /* HSStreamDeckDevicePedal.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = HSStreamDeckDevicePedal.h; path = extensions/streamdeck/HSStreamDeckDevicePedal.h; sourceTree = "<group>"; };
@@ -3675,6 +3680,8 @@
 				D6C32CD027DDD68E001AA22E /* libspaces.m */,
 				D6C32CD127DDD68E001AA22E /* private.h */,
 				4FD0AB211B74856600A82496 /* spaces.lua */,
+				A1E002000000000000000005 /* compat.h */,
+				A1E002000000000000000004 /* test_spaces.lua */,
 				4FD0AB231B74857D00A82496 /* libspaces_watcher.m */,
 			);
 			name = spaces;
@@ -4207,6 +4214,7 @@
 				4FDD8E511C83612C00085D7A /* HSalert.m */,
 				4FDD8E8E1C8DED1C00085D7A /* HSappfinder.m */,
 				4C403D631CBE5B9F00EE20ED /* HSapplication.m */,
+				A1E002000000000000000002 /* HSspaces.m */,
 				4FEF4D4E1C5FA01000E3B939 /* HSaudiodevice.m */,
 				4FDD8E4D1C834C8100085D7A /* HSbase64.m */,
 				4FCC52CD1E1527EF007F93D0 /* HSbrightness.m */,
@@ -7037,6 +7045,7 @@
 				220B882A27F8F954006C0B2B /* test_image.lua in Resources */,
 				4C5BA6B71C85EB0400E68CA9 /* test_fs.lua in Resources */,
 				4C403D661CBE627200EE20ED /* test_application.lua in Resources */,
+				A1E002000000000000000003 /* test_spaces.lua in Resources */,
 				4F6CE1311C6B93A90016668E /* test_timer.lua in Resources */,
 				4FDD8E7C1C85A05700085D7A /* lsunit.lua in Resources */,
 				4FDD8E7E1C85A06800085D7A /* testinit.lua in Resources */,
@@ -7823,6 +7832,7 @@
 				4F2C0C7321BB4A04008F32C1 /* HSinspect.m in Sources */,
 				4FEE39D91F0A697400935F90 /* HScrash.m in Sources */,
 				4C403D641CBE5B9F00EE20ED /* HSapplication.m in Sources */,
+				A1E002000000000000000001 /* HSspaces.m in Sources */,
 				4C8F8CB31CC38B7E00F72CE5 /* HSuielement.m in Sources */,
 				D02F95291A00221C00E28BB2 /* HSrequire_all.m in Sources */,
 				4C5BA6B51C85EAEB00E68CA9 /* HSfs.m in Sources */,
