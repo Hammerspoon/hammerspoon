@@ -177,6 +177,14 @@ function op_docs() {
     if [ "${DOCS_HTML}" == 1 ]; then
         echo "Building docs HTML..."
         "${DOCSCRIPT}" -o "${BUILD_HOME}" --html ${DOCS_SEARCH_DIRS[@]}
+        # The HTML pages load these from their own directory, and index.html
+        # searches docs_index.json, which the JSON build writes.
+        cp "${HAMMERSPOON_HOME}/scripts/docs/templates/docs.css" \
+           "${HAMMERSPOON_HOME}/scripts/docs/templates/jquery.js" \
+           "${BUILD_HOME}/html/" || fail "Unable to copy docs.css/jquery.js into the HTML docs"
+        if [ "${DOCS_JSON}" == 1 ]; then
+            cp "${BUILD_HOME}/docs_index.json" "${BUILD_HOME}/html/" || fail "Unable to copy docs_index.json into the HTML docs"
+        fi
     fi
 
     if [ "${DOCS_SQL}" == 1 ]; then
@@ -375,6 +383,8 @@ function op_release() {
     ${RM} -rf docs/LuaSkin
     cp -r "${BUILD_HOME}/html/" docs/
     cp -r "${BUILD_HOME}/html/" "docs/${VERSION}/"
+    # Only the latest docs.json is published, for tools that fetch it
+    cp "${BUILD_HOME}/docs.json" docs/
     git add .
     git commit --allow-empty -am "Add docs for ${VERSION}"
     git push
