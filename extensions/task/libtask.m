@@ -1,8 +1,11 @@
 #import <Cocoa/Cocoa.h>
 #import <Foundation/Foundation.h>
 #import <LuaSkin/LuaSkin.h>
+#import <fcntl.h>
+#import <sys/ioctl.h>
 
 #define USERDATA_TAG "hs.task"
+#define READ_CHUNK_SIZE 65536
 
 typedef struct _task_userdata_t {
     void *nsTask;
@@ -14,12 +17,129 @@ typedef struct _task_userdata_t {
     void *launchPath;
     void *arguments;
     void *inputData;
+    void *stdOutReader;
+    void *stdErrReader;
     int selfRef;
 } task_userdata_t;
 
+// Reads one of a task's output pipes in the background, from launch until every process holding the other end has closed it.
+//
+// Nothing here ever waits for data, so it is safe to use from the main thread. In particular, end of file must never be waited for: a
+// child which outlives the task inherits its pipes, so end of file can arrive arbitrarily long after the task has terminated.
+@interface HSTaskReader : NSObject
+// Called on the main thread when there is new output. Reading is paused until -resume. nil means that output is only being collected.
+@property (atomic, copy) void (^chunkHandler)(void);
+- (instancetype)initWithFileHandle:(NSFileHandle *)handle;
+- (void)start;
+- (void)resume;
+// Returns the output collected since the last call
+- (NSData *)take;
+// Returns the output collected since the last call, plus whatever is in the pipe right now. Any later output is read and discarded: closing
+// the pipe instead would kill a surviving child with SIGPIPE, and not reading it would block the child once the pipe is full.
+- (NSData *)finish;
+@end
+
+@implementation HSTaskReader {
+    NSFileHandle *fileHandle;
+    NSMutableData *buffer;
+    BOOL started;
+    BOOL discarding;
+    BOOL closed;
+}
+
+- (instancetype)initWithFileHandle:(NSFileHandle *)handle {
+    self = [super init];
+    if (self) {
+        fileHandle = handle;
+        buffer = [[NSMutableData alloc] init];
+    }
+    return self;
+}
+
+- (void)start {
+    @synchronized (self) {
+        // This only affects our end of the pipe, not the task's
+        int fd = fileHandle.fileDescriptor;
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+        started = YES;
+        [self resume];
+    }
+}
+
+- (void)resume {
+    @synchronized (self) {
+        if (!started || closed) return;
+
+        // The strong reference to self is intentional, it keeps us reading after the task object is gone. It is broken at end of file.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-retain-cycles"
+        fileHandle.readabilityHandler = ^(__unused NSFileHandle *handle) {
+            [self readChunk];
+        };
+#pragma clang diagnostic pop
+    }
+}
+
+- (void)readChunk {
+    @synchronized (self) {
+        if (closed) return;
+
+        void (^handler)(void) = self.chunkHandler;
+        if ([self readUpTo:READ_CHUNK_SIZE] > 0 && handler) {
+            fileHandle.readabilityHandler = nil;
+            dispatch_async(dispatch_get_main_queue(), handler);
+        }
+    }
+}
+
+// Must be called with the lock held, and before we are closed
+- (ssize_t)readUpTo:(size_t)size {
+    NSMutableData *chunk = [NSMutableData dataWithLength:size];
+    ssize_t count;
+    do {
+        count = read(fileHandle.fileDescriptor, chunk.mutableBytes, size);
+    } while (count < 0 && errno == EINTR);
+
+    if (count > 0) {
+        if (!discarding) [buffer appendBytes:chunk.bytes length:(NSUInteger)count];
+    } else if (count == 0 || errno != EAGAIN) {
+        closed = YES;
+        fileHandle.readabilityHandler = nil;
+        [fileHandle closeFile];
+    }
+    return count;
+}
+
+- (NSData *)take {
+    @synchronized (self) {
+        NSData *data = buffer;
+        buffer = [[NSMutableData alloc] init];
+        return data;
+    }
+}
+
+- (NSData *)finish {
+    @synchronized (self) {
+        // Only read what is already there, since a surviving child may be writing faster than we can read
+        int available = 0;
+        if (started && !closed) ioctl(fileHandle.fileDescriptor, FIONREAD, &available);
+        while (available > 0) {
+            ssize_t count = [self readUpTo:(size_t)MIN(available, READ_CHUNK_SIZE)];
+            if (count <= 0) break;
+            available -= count;
+        }
+
+        NSData *data = [self take];
+        discarding = YES;
+        self.chunkHandler = nil;
+        [self resume];
+        return data;
+    }
+}
+@end
+
 static LSRefTable refTable;
 NSMutableArray *tasks;
-id fileReadObserver; // This maybe ought to be __block __weak, but that's not allowed on global variables
 
 NSPointerArray *pointerArrayFromNSTask(NSTask *task) {
     NSPointerArray *result = nil;
@@ -106,6 +226,65 @@ void (^writerBlock)(NSFileHandle *) = ^(NSFileHandle *stdInFH) {
     });
 };
 
+// Calls the streaming callback. Returns whether it wants to be called again
+static BOOL callStreamCallback(task_userdata_t *userData, NSData *stdOut, NSData *stdErr) {
+    LuaSkin *skin = [LuaSkin sharedWithState:NULL];
+    lua_State *L = skin.L;
+    _lua_stackguard_entry(L);
+
+    [skin pushLuaRef:refTable ref:userData->luaStreamCallback];
+    [skin pushLuaRef:refTable ref:userData->selfRef];
+    [skin pushNSObject:[[NSString alloc] initWithData:stdOut encoding:NSUTF8StringEncoding]];
+    [skin pushNSObject:[[NSString alloc] initWithData:stdErr encoding:NSUTF8StringEncoding]];
+
+    BOOL continueStreaming = NO;
+    if (![skin protectedCallAndTraceback:3 nresults:1]) {
+        [skin logError:[NSString stringWithFormat:@"hs.task:setStreamingCallback() callback error: %s", lua_tostring(L, -1)]];
+    } else if (lua_type(L, -1) != LUA_TBOOLEAN) {
+        [skin logError:@"hs.task:setStreamingCallback() callback did not return a boolean"];
+    } else {
+        continueStreaming = lua_toboolean(L, -1);
+    }
+    lua_pop(L, 1); // result or error
+
+    _lua_stackguard_exit(L);
+    return continueStreaming;
+}
+
+static BOOL hasStreamCallback(task_userdata_t *userData) {
+    return userData->luaStreamCallback != LUA_NOREF && userData->luaStreamCallback != LUA_REFNIL;
+}
+
+// Hands new output of a running task to its streaming callback
+static void streamChunk(NSTask *task, HSTaskReader *reader, BOOL isStdErr) {
+    task_userdata_t *userData = userDataFromNSTask(task);
+    // If the task has terminated, its termination handler has already dealt with this output
+    if (!userData || userData->hasTerminated) return;
+
+    BOOL continueStreaming = NO;
+    if (hasStreamCallback(userData)) {
+        NSData *data = [reader take];
+        NSData *empty = [NSData data];
+        continueStreaming = callStreamCallback(userData, isStdErr ? empty : data, isStdErr ? data : empty);
+        // The callback may have waited for the task to exit, so userData must not be used from here on
+    }
+
+    // Without a streaming callback, the rest of the output is collected for the termination callback
+    if (!continueStreaming) reader.chunkHandler = nil;
+    [reader resume];
+}
+
+// Collects the last output of a terminated task. If it is still being streamed, it goes to the streaming callback, and none is returned
+static NSData *finishReader(task_userdata_t *userData, HSTaskReader *reader, BOOL isStdErr) {
+    BOOL streaming = (reader.chunkHandler != nil) && hasStreamCallback(userData);
+    NSData *data = [reader finish];
+    NSData *empty = [NSData data];
+
+    if (!streaming) return data;
+    if (data.length > 0) callStreamCallback(userData, isStdErr ? empty : data, isStdErr ? data : empty);
+    return empty;
+}
+
 void create_task(task_userdata_t *userData) {
     NSTask *task = [[NSTask alloc] init];
     NSPipe *stdOut = [NSPipe pipe];
@@ -117,6 +296,9 @@ void create_task(task_userdata_t *userData) {
     task.standardError = stdErr;
     task.standardInput = stdIn;
 
+    userData->stdOutReader = (__bridge_retained void *)[[HSTaskReader alloc] initWithFileHandle:stdOut.fileHandleForReading];
+    userData->stdErrReader = (__bridge_retained void *)[[HSTaskReader alloc] initWithFileHandle:stdErr.fileHandleForReading];
+
     task.launchPath = (__bridge NSString *)userData->launchPath;
     task.arguments = (__bridge NSArray *)userData->arguments;
     task.terminationHandler = ^(NSTask *task){
@@ -126,22 +308,7 @@ void create_task(task_userdata_t *userData) {
             LuaSkin *skin = [LuaSkin sharedWithState:NULL];
             _lua_stackguard_entry(skin.L);
 
-            NSFileHandle *stdOutFH = [task.standardOutput fileHandleForReading];
-            NSFileHandle *stdErrFH = [task.standardError fileHandleForReading];
             NSFileHandle *stdInFH = [task.standardInput fileHandleForWriting];
-
-            NSString *stdOut = nil;
-            NSString *stdErr = nil;
-
-            @try {
-                stdOut = [[NSString alloc] initWithData:[stdOutFH readDataToEndOfFile] encoding:NSUTF8StringEncoding];
-                stdErr = [[NSString alloc] initWithData:[stdErrFH readDataToEndOfFile] encoding:NSUTF8StringEncoding];
-            } @catch (NSException *exception) {
-                [skin logWarn:[NSString stringWithFormat:@"hs.task terminationHandler block encountered an exception: %@", exception.description]];
-            } @finally {
-                [stdOutFH closeFile];
-                [stdErrFH closeFile];
-            }
 
             userData = userDataFromNSTask(task);
 
@@ -157,6 +324,11 @@ void create_task(task_userdata_t *userData) {
             if (userData->isStream) {
                 [stdInFH closeFile];
             }
+
+            NSData *stdOutData = finishReader(userData, (__bridge HSTaskReader *)userData->stdOutReader, NO);
+            NSData *stdErrData = finishReader(userData, (__bridge HSTaskReader *)userData->stdErrReader, YES);
+            NSString *stdOut = [[NSString alloc] initWithData:stdOutData encoding:NSUTF8StringEncoding];
+            NSString *stdErr = [[NSString alloc] initWithData:stdErrData encoding:NSUTF8StringEncoding];
 
             if (userData->luaCallback != LUA_NOREF && userData->luaCallback != LUA_REFNIL) {
                 [skin pushLuaRef:refTable ref:userData->luaCallback];
@@ -184,7 +356,7 @@ void create_task(task_userdata_t *userData) {
 ///   * stdOut - A string containing the standard output of the process
 ///   * stdErr - A string containing the standard error output of the process
 ///  * streamCallbackFn - A optional callback function to be called whenever the task outputs data to stdout or stderr. The function must return a boolean value - true to continue calling the streaming callback, false to stop calling it. The function should accept three arguments:
-///   * task - The hs.task object or nil if this is the final output of the completed task.
+///   * task - The hs.task object
 ///   * stdOut - A string containing the standard output received since the last call to this callback
 ///   * stdErr - A string containing the standard error output received since the last call to this callback
 ///  * arguments - An optional table of command line argument strings for the executable
@@ -194,7 +366,8 @@ void create_task(task_userdata_t *userData) {
 ///
 /// Notes:
 ///  * The arguments are not processed via a shell, so you do not need to do any quoting or escaping. They are passed to the executable exactly as provided.
-///  * When using a stream callback, the callback may be invoked one last time after the termination callback has already been invoked. In this case, the `task` argument to the stream callback will be `nil` rather than the task userdata object and the return value of the stream callback will be ignored.
+///  * The stream callback always receives the last output of the task before the termination callback is called.
+///  * If the task leaves child processes running, anything they output after the task has terminated is discarded.
 static int task_new(lua_State *L) {
     // Check our arguments
     LuaSkin *skin = [LuaSkin sharedWithState:L];
@@ -496,16 +669,20 @@ static int task_launch(lua_State *L) {
         result = true;
         userData->hasStarted = YES ;
 
+        HSTaskReader *stdOutReader = (__bridge HSTaskReader *)userData->stdOutReader;
+        HSTaskReader *stdErrReader = (__bridge HSTaskReader *)userData->stdErrReader;
+
         if (userData->isStream) {
-            NSPipe *stdOut = task.standardOutput;
-            NSPipe *stdErr = task.standardError;
-
-            NSFileHandle *stdOutFH = [stdOut fileHandleForReading];
-            NSFileHandle *stdErrFH = [stdErr fileHandleForReading];
-
-            [stdOutFH readInBackgroundAndNotify];
-            [stdErrFH readInBackgroundAndNotify];
+            // These retain cycles are broken when the readers finish
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-retain-cycles"
+            stdOutReader.chunkHandler = ^{ streamChunk(task, stdOutReader, NO); };
+            stdErrReader.chunkHandler = ^{ streamChunk(task, stdErrReader, YES); };
+#pragma clang diagnostic pop
         }
+
+        [stdOutReader start];
+        [stdErrReader start];
     }
     @catch (NSException *exception) {
         [skin logWarn:[NSString stringWithFormat:@"hs.task:launch() Unable to launch hs.task process: %@", exception.reason]];
@@ -839,6 +1016,12 @@ static int task_gc(lua_State *L) {
     }
     task = nil;
 
+    // Nobody is left to take any more output
+    [(__bridge_transfer HSTaskReader *)userData->stdOutReader finish];
+    [(__bridge_transfer HSTaskReader *)userData->stdErrReader finish];
+    userData->stdOutReader = NULL;
+    userData->stdErrReader = NULL;
+
     userData->luaCallback = [skin luaUnref:refTable ref:userData->luaCallback];
     userData->selfRef = [skin luaUnref:refTable ref:userData->selfRef];
     userData->luaStreamCallback = [skin luaUnref:refTable ref:userData->luaStreamCallback];
@@ -854,8 +1037,6 @@ static int task_gc(lua_State *L) {
 
 static int task_metagc(__unused lua_State *L) {
     [tasks removeAllObjects];
-    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-    [nc removeObserver:fileReadObserver];
 
     return 0;
 }
@@ -907,83 +1088,6 @@ int luaopen_hs_libtask(lua_State* L) {
     refTable = [skin registerLibraryWithObject:USERDATA_TAG functions:taskLib metaFunctions:taskMetaLib objectFunctions:taskObjectLib];
 
     tasks = [[NSMutableArray alloc] init];
-
-    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-    fileReadObserver = [nc addObserverForName:NSFileHandleReadCompletionNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
-        NSFileHandle *fh = [note object];
-        NSData *fhData = [[note userInfo] objectForKey:NSFileHandleNotificationDataItem];
-
-        if ([fhData length] == 0) {
-            return;
-        }
-
-        NSString *dataString = [[NSString alloc] initWithData:fhData encoding:NSUTF8StringEncoding];
-
-        task_userdata_t *userData = userDataFromNSFileHandle(fh);
-
-        if (!userData) {
-            [skin logWarn:@"hs.task received output data from an unknown task. This may be a bug"];
-            return;
-        }
-
-        if (userData->luaStreamCallback != LUA_NOREF && userData->luaStreamCallback != LUA_REFNIL) {
-            LuaSkin *_skin = [LuaSkin sharedWithState:NULL];
-            lua_State *_L = _skin.L;
-            _lua_stackguard_entry(_L);
-            NSFileHandle *stdOutFH = [((__bridge NSTask *)userData->nsTask).standardOutput fileHandleForReading];
-            NSFileHandle *stdErrFH = [((__bridge NSTask *)userData->nsTask).standardError fileHandleForReading];
-
-            id stdOutArg = @"";
-            id stdErrArg = @"";
-
-            if (fh == stdOutFH) {
-                stdOutArg = dataString;
-            } else if (fh == stdErrFH) {
-                stdErrArg = dataString;
-            } else {
-                [_skin logError:@"hs.task:setStreamingCallback() Received data from an unknown file handle"];
-                _lua_stackguard_exit(_L);
-                return;
-            }
-
-            BOOL notLastGasp = (userData->selfRef != LUA_NOREF && userData->selfRef != LUA_REFNIL) ;
-            [_skin pushLuaRef:refTable ref:userData->luaStreamCallback];
-            if (notLastGasp) {
-                [_skin pushLuaRef:refTable ref:userData->selfRef];
-            } else {
-                lua_pushnil(L) ;
-            }
-            [_skin pushNSObject:stdOutArg];
-            [_skin pushNSObject:stdErrArg];
-
-            if (![_skin protectedCallAndTraceback:3 nresults:1]) {
-                const char *errorMsg = lua_tostring([_skin L], -1);
-                [_skin logError:[NSString stringWithFormat:@"hs.task:setStreamingCallback() callback error: %s", errorMsg]];
-                // No lua_pop() here, it's handled below
-            }
-
-            if (lua_type(_L, -1) != LUA_TBOOLEAN) {
-                [_skin logError:@"hs.task:setStreamingCallback() callback did not return a boolean"];
-            } else {
-                BOOL continueStreaming = lua_toboolean(_L, -1);
-
-                // there is nothing to stream further if this was invoked *after* the termination handler
-                // and an exception may be thrown, so let's just skip the readInBackgroundAndNotify instead...
-                if (continueStreaming && notLastGasp) {
-                    @try {
-                        [fh readInBackgroundAndNotify];
-                    } @catch (NSException *exception) {
-                        [_skin logError:[NSString stringWithFormat:@"hs.task:setStreamingCallback() post-callback background reading threw an exception. Please file a bug saying: %@", exception.description]];
-                    } @finally {
-                        ;
-                    }
-                }
-            }
-            lua_pop(_L, 1); // result or error
-            _lua_stackguard_exit(_L);
-        }
-
-    }];
 
     return 1;
 }

@@ -57,4 +57,16 @@
     SKIP_IN_TRAVIS()
     RUN_LUA_TEST()
 }
+
+- (void)testTaskSurvivingChild {
+    [self luaTestWithCheckAndTimeOut:10 setupCode:@"testTaskSurvivingChild()" checkCode:@"testTaskSurvivingChildValueCheck()"];
+}
+
+- (void)testStreamingTaskSurvivingChild {
+    [self luaTestWithCheckAndTimeOut:10 setupCode:@"testStreamingTaskSurvivingChild()" checkCode:@"testStreamingTaskSurvivingChildValueCheck()"];
+}
+
+- (void)testTaskLargeOutput {
+    [self luaTestWithCheckAndTimeOut:10 setupCode:@"testTaskLargeOutput()" checkCode:@"testTaskLargeOutputValueCheck()"];
+}
 @end
